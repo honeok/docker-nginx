@@ -1,0 +1,162 @@
+---
+name: "Build"
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY_IMAGE: ${{ vars.DOCKER_USERNAME }}/nginx
+
+jobs:
+  build:
+    name: "Build"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, platform: linux/amd64 }
+          - { os: ubuntu-26.04-arm, platform: linux/arm64 }
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@v7
+
+      - name: "Set version"
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" == "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(gh api --paginate repos/nginx/nginx/tags --jq '.[] | select(.name | test("^release-[0-9]+\\.[0-9]+\\.[0-9]+$")) | .name | sub("^release-"; "")' | sort -V | tail -n 1)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: "Fetch build dependencies"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . $GITHUB_WORKSPACE/scripts/deps.sh
+          . $GITHUB_WORKSPACE/scripts/fetch.sh
+          PLATFORM_PAIR=$(awk -F/ '{print $1"-"$2$3}' <<< ${{ matrix.platform }})
+          echo "PLATFORM_PAIR=$PLATFORM_PAIR" >> "$GITHUB_ENV"
+
+      - name: "Login dockerhub"
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: "Setup docker buildx"
+        uses: docker/setup-buildx-action@v4
+
+      - name: "Extract docker metadata"
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          tags: |
+            type=raw,value=alpine
+            type=raw,value=${{ steps.version.outputs.version }}-alpine
+          labels: |
+            org.opencontainers.image.created={{ commit_date 'YYYY-MM-DDTHH:mm:ss.SSS[Z]' }}
+            org.opencontainers.image.description=nginx is an HTTP web server, reverse proxy, content cache, load balancer, TCP/UDP proxy server, and mail proxy server.
+            org.opencontainers.image.licenses=BSD-2-Clause
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.event.repository.html_url }}
+            org.opencontainers.image.title=nginx
+            org.opencontainers.image.url=https://nginx.org
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      - name: "Build and export"
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          build-args: |
+            NGINX_VERSION=${{ steps.version.outputs.version }}
+            NGX_ACME_MODULE=${{ env.NGX_ACME_MODULE }}
+            NGX_AUTH_JWT_MODULE=${{ env.NGX_AUTH_JWT_MODULE }}
+            NGX_CACHE_PURGE_MODULE=${{ env.NGX_CACHE_PURGE_MODULE }}
+            RESTY_HEADERS_MORE_MODULE=${{ env.RESTY_HEADERS_MORE_MODULE }}
+            NGX_ZSTD_MODULE=${{ env.NGX_ZSTD_MODULE }}
+            NGX_STRIP_BINARIES=${{ env.NGX_STRIP_BINARIES }}
+          context: .
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+          platforms: ${{ matrix.platform }}
+
+      - name: "Export digest"
+        run: |
+          mkdir -p ${{ runner.temp }}/digests
+          digest=${{ steps.build.outputs.digest }}
+          touch ${{ runner.temp }}/digests/${digest#sha256:}
+
+      - name: "Upload digests"
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: "Merge"
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-26.04
+    needs: build
+
+    steps:
+      - name: "Download digests"
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: "Login dockerhub"
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: "Setup docker buildx"
+        uses: docker/setup-buildx-action@v4
+
+      - name: "Extract docker metadata"
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          tags: |
+            type=raw,value=alpine
+            type=raw,value=${{ needs.build.outputs.version }}-alpine
+
+      - name: "Create manifest and push"
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
+
+      - name: "Inspect image"
+        run: docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ needs.build.outputs.version }}-alpine

@@ -1,0 +1,39 @@
+---
+name: "Shellcheck"
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "**/*.sh"
+  pull_request:
+    paths:
+      - "**/*.sh"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: "Shellcheck"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: "Shellcheck"
+        uses: luizm/action-sh-checker@master
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHFMT_OPTS: -i 4 -sr
+        with:
+          sh_checker_only_diff: ${{ github.event_name == 'pull_request' }}
